@@ -544,7 +544,7 @@ class Flow:
         self._freeze = False
         self._graph: Graph | None = None
         self._entries: list[Node] = []
-        # === 工作流缓存（.alkaid0/workflow.db，cache=False 可关闭） ===
+        # === 工作流缓存（.alkaid0/workflow/workflow.db，cache=False 可关闭） ===
         self.cache: WorkflowCache | None = (
             WorkflowCache(default_db_path()) if cache else None)
         self._session_scope: str = ""  # ALKAID0_WORKFLOW_SESSION_ID 作用域

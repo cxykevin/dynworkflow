@@ -28,6 +28,10 @@ from dataclasses import dataclass
 from typing import Any
 
 DEFAULT_CACHE_DIRNAME = ".alkaid0"
+# DEFAULT_CACHE_SUBDIR 缓存所在的专用子目录（<cwd>/.alkaid0/workflow/）。
+# 缓存放进独立目录而不是直接放在 .alkaid0 下，是为了让 alkaid0 沙盒只放开
+# 这一个目录：.alkaid0 的其余内容（会话库、记忆、已启用技能）仍然不可读写。
+DEFAULT_CACHE_SUBDIR = "workflow"
 DEFAULT_DB_FILENAME = "workflow.db"
 
 _SCHEMA = """
@@ -54,8 +58,9 @@ CREATE TABLE IF NOT EXISTS node_cache (
 
 
 def default_db_path() -> pathlib.Path:
-    """default_db_path() 当前工作目录下的默认缓存库路径 .alkaid0/workflow.db"""
-    return pathlib.Path.cwd() / DEFAULT_CACHE_DIRNAME / DEFAULT_DB_FILENAME
+    """default_db_path() 当前工作目录下的默认缓存库路径 .alkaid0/workflow/workflow.db"""
+    return (pathlib.Path.cwd() / DEFAULT_CACHE_DIRNAME
+            / DEFAULT_CACHE_SUBDIR / DEFAULT_DB_FILENAME)
 
 
 def canonical_json(value: Any) -> str:

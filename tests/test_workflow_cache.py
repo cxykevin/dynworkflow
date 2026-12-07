@@ -90,8 +90,8 @@ def test_agent_result_cached_across_executions(
     flow.execute(solo(marker=token))
     assert acp.calls["hello"] == 1
     assert flow._result["solo"] == "out:hello"
-    assert (tmp_path / ".alkaid0" / "workflow.db").is_file()
-    assert _agent_rows(tmp_path / ".alkaid0" / "workflow.db") == [
+    assert (tmp_path / ".alkaid0" / "workflow" / "workflow.db").is_file()
+    assert _agent_rows(tmp_path / ".alkaid0" / "workflow" / "workflow.db") == [
         ("result", '"out:hello"')]
 
 
@@ -197,7 +197,7 @@ def test_unfinished_session_resumed_via_acp_load(
     with pytest.raises(ExceptionGroup):
         flow.execute(solo(marker=token))
     assert acp.real_runs == 1
-    db = tmp_path / ".alkaid0" / "workflow.db"
+    db = tmp_path / ".alkaid0" / "workflow" / "workflow.db"
     assert _agent_rows(db) == [("session", '"sess-123"')]
 
     # 第二轮（新 Flow 实例，等价于重跑进程）：命中 session 条目，
@@ -221,7 +221,7 @@ def test_no_session_cache_without_load_support(
         flow.execute(solo(marker=token))
     assert acp.real_runs == 1
 
-    db = tmp_path / ".alkaid0" / "workflow.db"
+    db = tmp_path / ".alkaid0" / "workflow" / "workflow.db"
     assert _agent_rows(db) == []  # 不支持 load → 不对未结束会话做缓存
 
     flow2, solo2, token2 = _make_solo_flow("wf-noload", acp)
@@ -233,8 +233,8 @@ def test_no_session_cache_without_load_support(
 def test_corrupt_db_degrades_gracefully(
         tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    cache_dir = tmp_path / ".alkaid0"
-    cache_dir.mkdir()
+    cache_dir = tmp_path / ".alkaid0" / "workflow"
+    cache_dir.mkdir(parents=True)
     (cache_dir / "workflow.db").write_bytes(b"not a sqlite database")
 
     acp = CountingACP()
@@ -423,7 +423,7 @@ def test_result_and_downstream_cached_together(
     assert f2._result["tail"] == "tail:1"
 
     # 缓存库中 head 保存的是 result + execute 组合描述符
-    db = tmp_path / ".alkaid0" / "workflow.db"
+    db = tmp_path / ".alkaid0" / "workflow" / "workflow.db"
     with sqlite3.connect(str(db)) as conn:
         rows = [json.loads(str(row[0])) for row in conn.execute(
             "SELECT value FROM node_cache WHERE node_id = 'head'")]

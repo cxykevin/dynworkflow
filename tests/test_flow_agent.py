@@ -9,7 +9,7 @@ from src.dynworkflow.flow import Flow, Result
 
 def test_flow_passes_configured_acp_to_yielded_agent(
         tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.chdir(tmp_path)  # 隔离默认缓存库 .alkaid0/workflow.db
+    monkeypatch.chdir(tmp_path)  # 隔离默认缓存库 .alkaid0/workflow/workflow.db
 
     class FakeACP:
         def run(self, prompt: str, **kwargs: Any) -> str:
