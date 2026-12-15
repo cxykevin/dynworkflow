@@ -434,3 +434,101 @@ def test_result_and_downstream_cached_together(
             {"kind": "execute", "node_id": "tail", "args": {"x": "1"}},
         ],
     }]
+
+
+def test_session_id_persisted_immediately_for_resume(
+        tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """拿到 session id 立即落库；即使被 BaseException 中断也能续跑。"""
+    from src.dynworkflow.cache import CacheContext, WorkflowCache
+
+    monkeypatch.chdir(tmp_path)
+
+    class Crash(BaseException):
+        """模拟进程被 kill 等非 Exception 中断。"""
+
+    class CrashACP:
+        def __init__(self) -> None:
+            self.resumed_ids: list[str] = []
+
+        def run(self, prompt: str, *, model: str = "", cwd: Any = ".",
+                status: Any = None) -> str:
+            if status is not None:
+                status.session_id = "sess-immediate"
+            raise Crash("process killed")
+
+        def run_resumed(self, prompt: str, session_id: str, *,
+                        model: str = "", cwd: Any = ".",
+                        status: Any = None) -> str:
+            self.resumed_ids.append(session_id)
+            status.session_id = session_id
+            return "continued"
+
+    db = tmp_path / ".alkaid0" / "workflow" / "workflow.db"
+    cache = WorkflowCache(db)
+    ctx = CacheContext(cache=cache, workflow="wf-crash", node_id="solo",
+                       session_scope="", code_hash="node-code")
+    acp = CrashACP()
+
+    with pytest.raises(Crash):
+        Agent("hello", path=tmp_path).run([], acp, cache_ctx=ctx)
+    assert _agent_rows(db) == [("session", '"sess-immediate"')]
+
+    # 重启：同一缓存键直接按 session 续跑，并升级为结果缓存
+    result = Agent("hello", path=tmp_path).run([], acp, cache_ctx=ctx)
+    assert result == "continued"
+    assert acp.resumed_ids == ["sess-immediate"]
+    assert _agent_rows(db) == [("result", '"continued"')]
+    cache.close()
+
+
+def test_resumed_session_id_updates_on_reinterrupt(
+        tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """续跑中途再次中断时，新的 session id 也要覆盖旧记录。"""
+    from src.dynworkflow.cache import CacheContext, WorkflowCache
+
+    monkeypatch.chdir(tmp_path)
+
+    class Interrupt(BaseException):
+        """模拟续跑时再次被中断。"""
+
+    class ReinterruptACP:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.resumed_ids: list[str] = []
+
+        def run(self, prompt: str, *, model: str = "", cwd: Any = ".",
+                status: Any = None) -> str:
+            self.calls += 1
+            if status is not None:
+                status.session_id = "sess-old"
+            raise Interrupt("first")
+
+        def run_resumed(self, prompt: str, session_id: str, *,
+                        model: str = "", cwd: Any = ".",
+                        status: Any = None) -> str:
+            self.resumed_ids.append(session_id)
+            if len(self.resumed_ids) == 1:
+                if status is not None:
+                    status.session_id = "sess-new"
+                raise Interrupt("second")
+            return "done"
+
+    db = tmp_path / ".alkaid0" / "workflow" / "workflow.db"
+    cache = WorkflowCache(db)
+    ctx = CacheContext(cache=cache, workflow="wf-reinterrupt", node_id="solo",
+                       session_scope="", code_hash="node-code")
+    acp = ReinterruptACP()
+
+    with pytest.raises(Interrupt):
+        Agent("hello", path=tmp_path).run([], acp, cache_ctx=ctx)
+    assert _agent_rows(db) == [("session", '"sess-old"')]
+
+    with pytest.raises(Interrupt):
+        Agent("hello", path=tmp_path).run([], acp, cache_ctx=ctx)
+    assert _agent_rows(db) == [("session", '"sess-new"')]
+
+    result = Agent("hello", path=tmp_path).run([], acp, cache_ctx=ctx)
+    assert result == "done"
+    assert acp.resumed_ids == ["sess-old", "sess-new"]
+    assert _agent_rows(db) == [("result", '"done"')]
+    cache.close()

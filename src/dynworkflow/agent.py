@@ -60,7 +60,6 @@ class AgentStatusSingleAgent:
     prompt: str
     path: str = "."
     tool_calls: list[ToolCall] = field(default_factory=list[ToolCall])
-    session_id: str = ""  # 本次调用使用的 ACP 会话 ID（未结束会话缓存依赖）
     node_id: str = ""  # 所属节点 ID（工作流调度时填充，独立调用为空）
     call_index: int = 0  # 节点内第几次 Agent/MultiAgent 调用（1 起，0 表示未知）
     agent_index: int = 1  # 本次调用内第几个 agent（1 起）
@@ -69,9 +68,13 @@ class AgentStatusSingleAgent:
     # 状态订阅回调：status 赋值或显式 notify() 时触发（stdio 状态上报使用）
     on_update: Callable[["AgentStatusSingleAgent"], None] | None = field(
         default=None, repr=False, compare=False)
+    # 会话 ID 赋值回调：拿到或切换 ACP sessionId 时立即触发（续跑缓存用）
+    on_session: Callable[[str], None] | None = field(
+        default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._status = AgentStatusEnum.WAITING
+        self._session_id = ""
 
     @property
     def status(self) -> AgentStatusEnum:
@@ -82,6 +85,19 @@ class AgentStatusSingleAgent:
     def status(self, value: AgentStatusEnum) -> None:
         self._status = value
         self.notify()
+
+    @property
+    def session_id(self) -> str:
+        """session_id 本次调用使用的 ACP 会话 ID（未结束会话缓存依赖）。"""
+        return self._session_id
+
+    @session_id.setter
+    def session_id(self, value: str) -> None:
+        self._session_id = value
+        callback = self.on_session
+        # 空字符串用于 retry 重置，不触发会话缓存写入
+        if callback is not None and value:
+            callback(value)
 
     def notify(self) -> None:
         """notify() 手动触发一次状态上报（嵌套字段如工具调用变化后调用）。"""
@@ -777,6 +793,11 @@ class Agent:
         if client is None:
             status.status = AgentStatusEnum.FAILURE
             raise RuntimeError("No ACP client configured for Agent")
+        if cache_ctx is not None and _supports_session_load(client):
+            # session id 一产生就立即持久化：即使进程被 kill 或收到
+            # BaseException 中断，重启后也能按该会话续跑。
+            status.on_session = lambda session_id: _store_agent_session(
+                cache_ctx, self.prompt, self.path, session_id)
         # === 缓存查询 ===
         entry = _agent_lookup(cache_ctx, self.prompt, self.path)
         if entry is not None:
