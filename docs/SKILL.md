@@ -75,7 +75,7 @@ def summarize() -> d.TaskGenerator:
     return d.Result(result)
 ```
 
-The value received from `yield` is the agent result. Use `MultiAgent` for multiple concurrent agent requests:
+The value received from `yield` is an `AgentReply`. It behaves like the original result value (string, or structured value when `structure_output=True`) and additionally exposes `session_id` and `send(prompt)`. Use `MultiAgent` for multiple concurrent agent requests:
 
 ```python
 @flow.node("Calculate")
@@ -86,6 +86,25 @@ def calculate() -> d.TaskGenerator:
     )
     return d.Result(results)
 ```
+
+## Continue a Conversation
+
+Call `send(prompt)` on an `AgentReply` to append another user message to the same ACP session. Yielding the returned object produces another `AgentReply`, so sends can be chained:
+
+```python
+@flow.node("Chat")
+def chat() -> d.TaskGenerator:
+    reply = yield d.Agent("Start the conversation")
+    assert reply.session_id
+    next_reply = yield reply.send("Continue")
+    return d.Result(next_reply)
+```
+
+- `send` reuses the original `Agent`'s `model`, `path`, `structure_output`, and ACP client configuration, and counts as a new call in the node (its `callIndex` increases).
+- Each send opens a fresh connection, resumes the existing session with `session/resume`, and sends a new `session/prompt`.
+- The same conversation cannot run concurrent sends; doing so raises an exception.
+- `MultiAgent` results do not support `send`.
+- Send results are cached by prompt hash. On re-run, completed Agent/send steps are skipped and execution resumes from the first unfinished or not-yet-executed send. A node that finishes while an unfinished send remains in cache raises an error.
 
 ## Pass Values Between Nodes
 

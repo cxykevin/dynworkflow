@@ -5,8 +5,8 @@
 `dynworkflow` 将工作流编排、Agent 执行、持久化和状态上报分开处理：
 
 - `src/dynworkflow/flow.py`：定义 `Flow`、`Node` 和任务调度。
-- `src/dynworkflow/agent.py`：管理 ACP 客户端、Agent 组、终止、重试和 Agent 状态。
-- `src/dynworkflow/cache.py`：保存工作流和节点缓存记录。
+- `src/dynworkflow/agent.py`：管理 ACP 客户端、Agent 组、追加消息（`AgentReply.send` / `SendAgent`）、终止、重试和 Agent 状态。
+- `src/dynworkflow/cache.py`：保存工作流、节点、Agent 成功会话与追加消息缓存记录。
 - `src/dynworkflow/reporter.py`：发送 JSONL 事件并转发节点线程日志。
 
 ## 工作流生命周期
@@ -38,6 +38,10 @@
 
 stdin 读取在 daemon 线程中执行，因为遍历 stdin 可能永久阻塞。父进程独立监控子进程是否存活，并在清理时发送关闭命令或强制终止子进程。
 
+## 追加消息（send）
+
+生成器节点中 `yield Agent(...)` 的返回值会被包装为 `AgentReply`：保留原结果语义（字符串或结构化值），并携带 `session_id` 与 `send(prompt)`。`send` 返回 `SendAgent`，由节点调度器像 `Agent` 一样执行；每次 `send` 新建独立 ACP 连接，通过 `session/resume` 恢复同一会话后发送 `session/prompt`。同一会话的并发 `send` 会直接抛出异常，`MultiAgent` 不支持 `send`。
+
 ## 缓存
 
 节点缓存键包含工作流标识、节点标识、会话作用域、函数代码哈希和已填充参数。缓存的节点描述可以表示：
@@ -46,6 +50,13 @@ stdin 读取在 daemon 线程中执行，因为遍历 stdin 可能永久阻塞�
 - 一个终值 `Result`；
 - 用于重放的下游 Execute 调用；
 - `Result` 与下游 Execute 调用的组合。
+
+除 `agent_cache` / `node_cache` 外，缓存还包含：
+
+- `agent_session_cache`：保存成功 Agent 结果的 `session_id`，供结果命中后继续 `send`；
+- `send_cache`：追加消息缓存。键的 payload hash 为 prompt hash；执行前写入 `pending`，完成后写入 `result`（含更新后的 `session_id`）。
+
+节点重跑时，已完成的 Agent / `send` 直接命中缓存跳过，执行从第一个 `pending` 或未缓存的 `send` 继续。若节点正常结束时缓存中仍存在本节点的 `pending` 条目，节点会报错。
 
 ## 状态上报
 

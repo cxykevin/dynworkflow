@@ -759,6 +759,37 @@ def _store_agent_session(cache_ctx: CacheContext | None, prompt: str,
         cache_ctx.cache.put_agent(info, "session", session_id)
 
 
+def _store_agent_session_meta(cache_ctx: CacheContext | None, prompt: str,
+                              path: str, session_id: str) -> None:
+    """_store_agent_session_meta() 记录成功 Agent 结果的 session id
+
+    与 result 条目分表保存，供 result 缓存命中后继续 ``send`` 追加消息。
+    """
+    if cache_ctx is None or cache_ctx.cache is None or not session_id:
+        return
+    info = cache_ctx.agent_key(prompt, path)
+    if info is not None:
+        cache_ctx.cache.put_agent_session(info, session_id)
+
+
+def _restore_agent_session(cache_ctx: CacheContext | None, prompt: str,
+                           path: str, status: AgentStatusSingleAgent) -> None:
+    """_restore_agent_session() 从独立表恢复成功 Agent 结果的 session id
+
+    直接赋值 ``_session_id``，避免触发 ``on_session`` 回调把 result 条目
+    覆盖成 session 条目。
+    """
+    if cache_ctx is None or cache_ctx.cache is None:
+        return
+    info = cache_ctx.agent_key(prompt, path)
+    if info is None:
+        return
+    session_id = cache_ctx.cache.get_agent_session(info)
+    if session_id:
+        status._session_id = session_id
+        status.notify()
+
+
 class Agent:
     """通过 ACP v2 执行的子 Agent。
 
@@ -806,7 +837,9 @@ class Agent:
         if entry is not None:
             kind, value = entry
             if kind == "result":
-                # 正常缓存命中：直接返回结果
+                # 正常缓存命中：恢复 session id（供后续 send 续接）后直接返回结果
+                _restore_agent_session(cache_ctx, self.prompt, self.path,
+                                       status)
                 status.status = AgentStatusEnum.SUCCESS
                 return value
             # kind == "session"：按需使用 ACP load 恢复会话后继续执行；
@@ -822,6 +855,8 @@ class Agent:
                     result = self._apply_structure_output(result)
                     _store_agent_result(cache_ctx, self.prompt, self.path,
                                         result)
+                    _store_agent_session_meta(
+                        cache_ctx, self.prompt, self.path, status.session_id)
                     status.status = AgentStatusEnum.SUCCESS
                     return result
         try:
@@ -837,6 +872,8 @@ class Agent:
             raise
         result = self._apply_structure_output(result)
         _store_agent_result(cache_ctx, self.prompt, self.path, result)
+        _store_agent_session_meta(cache_ctx, self.prompt, self.path,
+                                  status.session_id)
         status.status = AgentStatusEnum.SUCCESS
         return result
 
@@ -869,6 +906,176 @@ class Agent:
             return group.wait_all()[0]
         finally:
             _unregister_agent_group(node_id, call_index)
+
+    def _make_reply(self, value: Any, session_id: str) -> "AgentReply":
+        """_make_reply() 把节点 yield 的结果包装为可继续 send 的回复"""
+        return AgentReply(value, session_id, agent=self)
+
+
+class _ConversationGuard:
+    """同一会话同时只允许一个 send 运行。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError(
+                "Concurrent send on the same Agent conversation is not allowed")
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+class AgentReply:
+    """节点中 yield Agent 得到的回复对象。
+
+    - 保留原结果语义：str 结果可按字符串比较/输出，结构化结果可下标取值。
+    - 携带 ``session_id``，并通过 ``send(prompt)`` 在同一 ACP 会话追加消息。
+    """
+
+    def __init__(self, value: Any, session_id: str, *,
+                 agent: "Agent",
+                 guard: _ConversationGuard | None = None) -> None:
+        self.value = value
+        self.session_id = session_id
+        self._agent = agent
+        self._guard = guard if guard is not None else _ConversationGuard()
+
+    def send(self, prompt: str) -> "SendAgent":
+        """send() 返回可在节点中 yield 的续接调用对象（沿用本次会话）"""
+        return SendAgent(prompt, self._agent, self.session_id, self._guard)
+
+    def _dynworkflow_cache_value(self) -> Any:
+        """_dynworkflow_cache_value() 缓存序列化时还原为原始结果值"""
+        return self.value
+
+    def __str__(self) -> str:
+        return str(self.value)
+
+    def __repr__(self) -> str:
+        return f"AgentReply({self.value!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, AgentReply):
+            return bool(self.value == other.value)
+        return bool(self.value == other)
+
+    def __hash__(self) -> int:
+        return hash(self.value)
+
+    def __bool__(self) -> bool:
+        return bool(self.value)
+
+    def __len__(self) -> int:
+        return len(self.value)
+
+    def __iter__(self) -> Any:
+        return iter(self.value)
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self.value
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.value[key]
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        """get() 结构化为 dict 时按 key 取值"""
+        if isinstance(self.value, dict):
+            return self.value.get(key, default)
+        return default
+
+    def keys(self) -> Any:
+        return self.value.keys()
+
+    def items(self) -> Any:
+        return self.value.items()
+
+    def values(self) -> Any:
+        return self.value.values()
+
+
+class SendAgent:
+    """``AgentReply.send()`` 产生的追加消息调用对象。
+
+    通过 ``session/resume`` 在既有 ACP 会话上继续发 ``session/prompt``。
+    每次执行都会新建独立的 ACP 连接，并作为节点内一次新调用计入状态。
+    """
+
+    def __init__(self, prompt: str, agent: "Agent", session_id: str,
+                 guard: _ConversationGuard) -> None:
+        self.prompt = prompt
+        self._agent = agent
+        self._session_id = session_id
+        self._guard = guard
+
+    def _make_reply(self, value: Any, session_id: str) -> AgentReply:
+        """_make_reply() 把本次 send 结果包装为可继续 send 的回复"""
+        return AgentReply(value, session_id, agent=self._agent,
+                          guard=self._guard)
+
+    def run(self, call_info: AgentStatus,
+            acp: AgentClientInterface | None = None,
+            *, cache_ctx: CacheContext | None = None,
+            report: bool = False, node_id: str = "",
+            call_index: int = 0) -> Any:
+        """run() 执行一次追加消息调用（生成新 status / call_index）"""
+        status = AgentStatusSingleAgent(
+            prompt=self.prompt, path=str(self._agent.path), node_id=node_id,
+            call_index=call_index, agent_index=1, agent_count=1)
+        call_info.append(status)
+        reporter = optional_reporter(report)
+        if reporter is not None:
+            reporter.bind(status)
+        try:
+            self._guard.acquire()
+        except Exception:
+            status.status = AgentStatusEnum.FAILURE
+            raise
+        try:
+            send_info = (cache_ctx.send_key(self.prompt)
+                         if cache_ctx is not None else None)
+            cache = cache_ctx.cache if cache_ctx is not None else None
+            entry = (cache.get_send(send_info)
+                     if cache is not None and send_info is not None else None)
+            if entry is not None and entry[0] == "result":
+                _, value, cached_session = entry
+                if cached_session:
+                    status.session_id = cached_session
+                status.status = AgentStatusEnum.SUCCESS
+                return value
+            client = acp or self._agent.acp
+            if client is None:
+                status.status = AgentStatusEnum.FAILURE
+                raise RuntimeError("No ACP client configured for Agent")
+            run_resumed = getattr(client, "run_resumed", None)
+            if not callable(run_resumed):
+                status.status = AgentStatusEnum.FAILURE
+                raise RuntimeError(
+                    "ACP client does not support session/resume")
+            session_id = self._session_id
+            if not session_id:
+                status.status = AgentStatusEnum.FAILURE
+                raise RuntimeError("No ACP session id available for send")
+            status.session_id = session_id
+            status.status = AgentStatusEnum.RUNNING
+            if cache is not None and send_info is not None:
+                cache.put_send_pending(send_info, session_id)
+            result = run_resumed(
+                self.prompt, session_id, model=self._agent.model,
+                cwd=self._agent.path, status=status)
+            result = self._agent._apply_structure_output(result)
+            if cache is not None and send_info is not None:
+                cache.put_send_result(
+                    send_info, result, status.session_id or session_id)
+            status.status = AgentStatusEnum.SUCCESS
+            return result
+        except BaseException:
+            if status.status is not AgentStatusEnum.FAILURE:
+                status.status = AgentStatusEnum.FAILURE
+            raise
+        finally:
+            self._guard.release()
 
 
 class _AgentGroup:

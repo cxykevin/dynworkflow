@@ -42,6 +42,8 @@
 - `agentIndex`：本次调用中的 Agent 序号，从 1 开始。
 - `action`：`terminate` 或 `retry`。
 
+追加消息（`AgentReply.send`）会以新的 `callIndex` 上报 `agents_start` / `agent` 事件，但不提供 `agent` 控制命令（`terminate`/`retry`）。
+
 ## stdout 状态上报协议
 
 启用上报后，每个事件都会作为一行 JSON 对象输出。输出使用 bracketed-paste 标记包裹：

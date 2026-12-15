@@ -1,13 +1,16 @@
 from .flow import Flow, Agents, Result, Node, Execute, NodeResult, TaskGenerator
 from .agent import (
     Agent,
+    AgentReply,
     MultiAgent,
-    AgentClient
+    AgentClient,
+    SendAgent,
 )
 
 __all__ = [
     "Flow",
     "Agent",
+    "AgentReply",
     "Agents",
     "MultiAgent",
     "Result",
@@ -15,5 +18,6 @@ __all__ = [
     "Execute",
     "NodeResult",
     "TaskGenerator",
-    "AgentClient"
+    "AgentClient",
+    "SendAgent",
 ]

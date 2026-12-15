@@ -14,9 +14,9 @@ import textwrap
 import traceback
 from enum import Enum
 
-from .agent import (Agent, AgentClientInterface, MultiAgent, AgentStatus,
-                    find_agent_group, gen_conn_info_from_env,
-                    raise_in_thread)
+from .agent import (Agent, AgentReply, AgentClientInterface, MultiAgent,
+                    AgentStatus, SendAgent, find_agent_group,
+                    gen_conn_info_from_env, raise_in_thread)
 from .cache import CacheContext, WorkflowCache, default_db_path
 from .reporter import bind_node_print, optional_reporter, unbind_node_print
 
@@ -317,10 +317,20 @@ class Node():
                                              report=flow._report,
                                              node_id=self._node_id,
                                              call_index=call_number)
+                    if isinstance(agents_call, (Agent, SendAgent)):
+                        # Agent/send 的 yield 结果为可继续 send 的回复对象
+                        session_id = (call_info[0].session_id
+                                      if call_info else "")
+                        result = agents_call._make_reply(result, session_id)
             else:
                 val = self._func(**dic)  # 调用函数
                 assert not isinstance(val, Generator)
                 ret = val
+            # 节点结束时缓存仍有未完成 send：说明对话链不完整，直接报错
+            if flow.cache is not None and flow.cache.has_pending_sends(
+                    flow._session_scope, flow._workflow_id, self._node_id):
+                raise RuntimeError(
+                    f"Node {self._node_id} ended with unfinished send")
         except NodeTerminated:
             self.status = NodeStatus.ERROR
             self._report_status(flow, NodeStatus.ERROR, dic)
@@ -491,7 +501,8 @@ class Execute:
 
 type Agents = (
     MultiAgent |
-    Agent
+    Agent |
+    SendAgent
 )  # Agents 子 Agent 对象
 type NodeResultItem = (
     Execute |
@@ -505,7 +516,7 @@ type NodeResult = (
 )  # Nodes 节点返回对象
 type TaskGenerator = (Generator[
     Agents,
-    StructureOutput | str,
+    Any,
     NodeResult
 ])  # TaskGenerator 任务生成器
 type TaskGen = (Callable[
