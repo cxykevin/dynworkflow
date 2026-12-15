@@ -159,3 +159,46 @@ def test_agent_client_anchors_existing_file_and_keeps_commands(
 
     ws_client = AgentClient("ws://127.0.0.1:7433/acp?k=a")
     assert ws_client.path == "ws://127.0.0.1:7433/acp?k=a"
+
+
+@pytest.mark.parametrize(("stop_reason", "error_msg", "expected"), [
+    ("refusal", "model refused", "model refused"),
+    ("cancelled", "stream aborted", "stream aborted"),
+    ("cancelled", "", "cancelled"),
+    ("refusal", "", "refusal"),
+])
+def test_prompt_stop_reason_raises_with_error_msg(
+        tmp_path: Path, stop_reason: str, error_msg: str,
+        expected: str) -> None:
+    update: dict[str, Any] = {
+        "sessionUpdate": "state_update", "state": "idle",
+        "stopReason": stop_reason,
+    }
+    if error_msg:
+        update["alk.cxykevin.top/error_msg"] = error_msg
+    script = tmp_path / "stop_agent.py"
+    script.write_text(textwrap.dedent(f'''
+        import json
+        import sys
+        for line in sys.stdin:
+            message = json.loads(line)
+            method = message.get("method")
+            request_id = message.get("id")
+            if method == "initialize":
+                print(json.dumps({{"jsonrpc": "2.0", "id": request_id, "result": {{
+                    "protocolVersion": 2, "capabilities": {{}},
+                    "info": {{"name": "fake", "version": "1"}}}}}}), flush=True)
+            elif method == "session/new":
+                print(json.dumps({{"jsonrpc": "2.0", "id": request_id,
+                    "result": {{"sessionId": "s1"}}}}), flush=True)
+            elif method == "session/prompt":
+                update = {update!r}
+                print(json.dumps({{"jsonrpc": "2.0", "method": "session/update",
+                    "params": {{"sessionId": "s1", "update": update}}}}), flush=True)
+                print(json.dumps({{"jsonrpc": "2.0", "id": request_id,
+                    "result": {{}}}}), flush=True)
+    '''), encoding="utf-8")
+    acp = AgentClient(f"{sys.executable} {script}", timeout=2)
+    with pytest.raises(RuntimeError, match=stop_reason) as exc_info:
+        acp.run("hi", cwd=tmp_path)
+    assert expected in str(exc_info.value)

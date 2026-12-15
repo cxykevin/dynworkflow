@@ -707,7 +707,10 @@ class AgentClient:
         update = collector.idle_update or {}
         stop_reason = update.get("stopReason")
         if stop_reason in {"refusal", "cancelled"}:
-            raise RuntimeError(f"ACP prompt stopped: {stop_reason}")
+            error_msg = update.get("alk.cxykevin.top/error_msg")
+            detail = f": {error_msg}" if isinstance(
+                error_msg, str) and error_msg else ""
+            raise RuntimeError(f"ACP prompt stopped: {stop_reason}{detail}")
         return collector.text()
 
     def close(self) -> None:
